@@ -1,0 +1,5 @@
+/target
+.env
+alwaysdesk.db
+alwaysdesk.db-*
+alwaysdesk-workspace/
