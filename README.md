@@ -30,14 +30,14 @@ Local-first always-on personal AI agent for Windows and Linux. AlwaysDesk gives 
 - **Token budget**: tracks prompt/completion tokens per run (provider usage when available, character-based estimate otherwise) and stops model calls when the daily budget is reached (`0` = unlimited).
 - **Audit log and activity feed**: every tool call is recorded with its decision, target and result; every run is recorded with kind, status, model, tokens and summary.
 - **In-app notifications**: proactive findings, approval requests and task failures appear in the Inbox.
-- **CLI**: `init`, `serve`, `ask`, `approve`, `reject`, `tick`, `status`.
+- **CLI**: `init`, `serve`, `ask`, `journal`, `history`, `approve`, `reject`, `tick`, `status`.
 - **Security**: loopback-only default listener, refusal to bind non-loopback without a token, constant-time token comparison, `Authorization: Bearer`/`X-API-Token`/query token support, security headers and a restrictive CSP.
 
 ## Requirements
 
 - Rust 1.89 or newer to build from source.
 - Windows 10/11 or Linux.
-- An OpenAI-compatible chat completions endpoint that supports tool/function calling. Default: local Ollama at `http://127.0.0.1:11434/v1` with model `qwen2.5:7b` (Ollama supports tool calling for Qwen 2.5).
+- For agent runs, an OpenAI-compatible chat completions endpoint that supports tool/function calling. Default: local Ollama at `http://127.0.0.1:11434/v1` with model `qwen2.5:7b` (Ollama supports tool calling for Qwen 2.5).
 - Optional API key supplied through an environment variable (never through CLI arguments or stored in SQLite).
 
 ## Quick start
@@ -100,12 +100,33 @@ Commands:
 | `init` | Create/migrate the database, seed default settings/rules and create the workspace. Idempotent. |
 | `serve [--listen ADDR] [--token TOKEN] [--allow-insecure] [--tick-seconds N]` | Run the web console and background scheduler. Default listen `127.0.0.1:8787`, tick interval 15 seconds. |
 | `ask <MESSAGE> [--thread ID] [--json]` | Run one interactive chat turn and print the reply (or full JSON outcome). |
+| `journal add <TEXT> [--kind KIND] [--tag TAG]... [--json]` | Save one entry. Use `--stdin` instead of `<TEXT>` to read a pipe. |
+| `journal list [--limit N] [--json]` | List entries newest first (default 50, maximum 200). |
+| `journal search <QUERY> [--limit N] [--json]` | Search text and tags (default 50, maximum 100). |
+| `history [--thread ID] [--limit N] [--json]` | Show the last N messages from one thread in chronological order (default `main`, 100 messages, maximum 300). |
 | `approve <ID> [--json]` | Approve a pending action, execute it and resume the thread. |
 | `reject <ID> [--reason TEXT] [--json]` | Reject a pending action and resume the thread with the rejection. |
 | `tick` | Run one scheduler pass (due task or proactive heartbeat) and print a JSON report. |
 | `status [--json]` | Print dot name, model, today's tokens/budget, task/approval/notification counts and proactive schedule. |
 
 `serve` refuses to bind a non-loopback address without a token unless `--allow-insecure` is passed. The token can also be provided through `ALWAYSDESK_TOKEN`.
+
+### Local journal and history
+
+`journal` and `history` use the SQLite database selected by `--db` directly. No server is needed. `journal list`, `journal search` and `history` open an existing database read-only, without migrations. `journal add` can initialize a new database and stores text as data, not as a command. None of these commands creates a workspace, starts an agent run or contacts a model. **Recent entries may be included in the context sent to your configured model on a later agent run.**
+
+```bash
+alwaysdesk journal add "Prefer short summaries" --kind preference --tag reports --tag style
+spokendesk preview plan.json | alwaysdesk journal add --stdin --tag preview
+alwaysdesk journal search preview --json
+alwaysdesk journal list --limit 5
+alwaysdesk history --limit 10
+alwaysdesk history --thread task-7 --json
+```
+
+Choose exactly one input: a text argument or `--stdin`. The latter reads the whole pipe as one UTF-8 entry, including internal line breaks. Blank, invalid UTF-8 or oversized input (more than 32,000 bytes, including any final newline) is rejected without saving a partial entry. Kinds are `note` (default), `preference`, `fact` and `observation`. Repeat `--tag` to supply multiple tags.
+
+`--json` matches the HTTP API: `add` prints the saved entry, `list` and `search` return `query`, `count` and `entries`, and `history` returns `thread_id`, `count` and `messages`. Entry `tags` are a comma-separated string. Read limits are clamped to at least 1 and to the maxima above. As in the HTTP API, a blank search is a list request (maximum 200).
 
 ## Web console and HTTP API
 
@@ -125,7 +146,7 @@ Every response includes `X-Content-Type-Options: nosniff`, `X-Frame-Options: DEN
 | `POST` | `/api/tasks/{id}/run` | Run a task immediately (active or paused; not done or waiting for approval). |
 | `GET`/`POST` | `/api/journal?query=...` | List/search journal entries or add `{"content","kind","tags":[]}`. |
 | `DELETE` | `/api/journal/{id}` | Delete a journal entry. |
-| `GET` | `/api/approvals?status=pending\|approved\|rejected\|all` | List approval requests. |
+| `GET` | `/api/approvals?status=pending\|executing\|approved\|rejected\|all` | List approval requests. |
 | `POST` | `/api/approvals/{id}/approve` | Execute the pending action and resume its thread. |
 | `POST` | `/api/approvals/{id}/reject` | Reject with optional `{"reason":"..."}` and resume its thread. |
 | `GET`/`POST` | `/api/rules` | List rules or upsert `{"tool","pattern","decision","note"}`. |
@@ -135,7 +156,9 @@ Every response includes `X-Content-Type-Options: nosniff`, `X-Frame-Options: DEN
 | `POST` | `/api/notifications/{id}/read` | Mark one notification read. |
 | `POST` | `/api/notifications/read-all` | Mark all notifications read. |
 
-Settings available through `PUT /api/settings`:
+`PUT /api/settings` saves the entire patch and any schedule change in one transaction. Invalid settings or a failed write leave the previous values intact. Sending the same interval again preserves `next_proactive_at`.
+
+Available settings:
 
 | Setting | Default | Description |
 | --- | --- | --- |
@@ -170,9 +193,11 @@ Rule patterns are case-insensitive globs supporting `*` and `?`. Exact tool matc
 Approval flow:
 
 1. When a tool call matches an `ask` rule, the run is saved as `awaiting_approval`, an approval row and notification are created, and remaining parallel calls from the same model response are skipped with a tool message.
-2. The conversation thread refuses new chat messages (`409`) until the approval is resolved.
-3. Approving executes the tool, writes its result as the tool message for the original call id, and runs a continuation with full context. Rejecting writes a rejection message (including your optional reason) and resumes the same way.
-4. For task threads, the task enters `waiting_approval` and is rescheduled automatically after the continuation finishes unless another approval is requested.
+2. A thread accepts only one unresolved approval at a time, even across CLI processes. It refuses new chat messages (`409`) until the action is resolved. If an older database has multiple unresolved approvals for the same thread, the model resumes only after the last one is resolved.
+3. Approving first changes `pending` to `executing` in SQLite. Only the process that claimed the action may run the tool. Rejecting a pending action skips the tool and includes your optional reason in the result.
+4. The final decision, audit entry and tool message for the original call ID are saved together before the thread resumes. For task threads, the task leaves `waiting_approval` after the continuation unless another approval is requested.
+
+Disconnecting from the HTTP API does not stop an active worker. If the process stops or the final write fails, an action can remain `executing` even after the tool has run. Its thread stays blocked and AlwaysDesk will not retry the action. Check `GET /api/approvals?status=executing` and verify the actual outcome before taking further action.
 
 ## How it works
 
@@ -180,8 +205,8 @@ Approval flow:
 - **Scheduler**: `serve` runs a background tick every `--tick-seconds` (default 15). Each tick runs at most one due task, otherwise one due proactive heartbeat. Tokens today are checked before any model call; if the budget is exhausted the tick is skipped.
 - **Proactive mode**: starts with a per-run thread, receives only `remember`, `search_journal`, `list_tasks`, `create_task`, `update_task`, `list_files`, `read_file`, `fetch_url`, `spawn_subagent` and `notify`, and cannot request approvals. It is instructed to notify only about concrete, useful findings.
 - **Model requests**: messages are rebuilt from the SQLite thread history (last 40 messages, skipping orphaned leading tool messages), plus a generated system prompt with persona, current UTC time, workspace, mode, allowed tools, active tasks and recent journal entries.
-- **Token accounting**: uses `usage.prompt_tokens` / `usage.completion_tokens` when present and falls back to a `chars / 4` estimate.
-- **Storage**: one SQLite file with WAL, foreign keys, FTS5 journal search, settings, messages, tasks, runs, journal, rules, approvals, audit and notifications; migrations use `PRAGMA user_version`.
+- **Token accounting**: reported `usage.prompt_tokens` and `usage.completion_tokens` count toward the daily budget even on an empty or failed response. For successful responses, missing counts are estimated from the text length.
+- **Storage**: one SQLite file with WAL, foreign keys, FTS5 journal search, settings, messages, tasks, runs, journal, rules, approvals, audit and notifications. Schema v2 automatically upgrades v1 databases, preserving existing tasks and history. New task IDs start above surviving task and `task-N` thread references and are never reused after deletion.
 
 ## Security and privacy
 
@@ -203,7 +228,7 @@ Approval flow:
 - Subagents are read-only, synchronous and capped at 4 tool steps; they cannot spawn nested subagents.
 - `fetch_url` rules are evaluated against the requested URL, not each redirect hop; responses are decoded as UTF-8 with lossy replacement, so non-UTF-8 encodings may glitch. Binary bodies are returned as lossy text and capped at 12,000 characters.
 - Shell output is buffered then truncated; very large command output can consume memory before truncation. Commands time out after 30 seconds and are killed on drop.
-- The scheduler runs in-process; run one `serve` instance per database. A single in-process mutex serializes agent runs, so one slow model call delays other runs.
+- Run one `serve` instance per database. The server queues runs behind an in-process mutex. Competing CLI processes use an OS lock on `<database>-run.lock` and report a conflict rather than interleaving chat history or consuming a scheduled run. The empty lock file can remain after exit; do not remove it while the agent is running.
 - Token estimates are approximate when the provider omits usage; budgets are checked before each model call, so a single call can exceed the remaining budget by one response.
 - The model must support OpenAI-style tool calling. Plain completion-only models will not work.
 - No image input, voice input or file upload in chat; the web console is local-only and uses inline assets.

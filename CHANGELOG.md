@@ -3,6 +3,18 @@
 All notable changes to AlwaysDesk are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- Add, list and search local journal entries with `journal`, or read a conversation or task thread with `history`. Both commands support HTTP-compatible JSON without starting an agent run or contacting a model. `journal add --stdin` accepts one UTF-8 entry of up to 32,000 bytes. Recent entries may become part of a later agent run's model context.
+
+### Fixed
+- Migrate v1 databases to schema v2 without reusing task IDs still referenced by history. Deleting a task no longer makes its ID available to new tasks.
+- Save settings and the heartbeat schedule atomically. Resubmitting the current interval no longer postpones the next heartbeat.
+- Claim each approval before running its tool, even across processes. Record the decision, audit entry and tool message together. Interrupted actions with an unknown outcome remain `executing` and cannot be replayed.
+- Keep agent runs serialized until the worker finishes, even if the HTTP client disconnects. Reject competing CLI turns before they append incomplete tool calls.
+- Count reported token usage against the daily budget even when a model response is empty or invalid.
+
 ## [1.0.0] - 2026-12-23
 
 ### Added
