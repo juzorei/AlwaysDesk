@@ -5,9 +5,11 @@ use alwaysdesk::model::{
 };
 use alwaysdesk::{agent, scheduler, server, tools};
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::error::{ContextKind, ContextValue, ErrorKind, KindFormatter};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde_json::json;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::TcpListener;
 
@@ -63,6 +65,11 @@ enum Command {
     Serve(ServeArgs),
     /// Send one message to the dot and print the result.
     Ask(AskArgs),
+    /// Save and read journal entries locally, without running the agent.
+    #[command(subcommand)]
+    Journal(JournalCommand),
+    /// Read a thread's latest messages in chronological order.
+    History(HistoryArgs),
     /// Approve a pending action, execute it and resume the dot.
     Approve(ApproveArgs),
     /// Reject a pending action and resume the dot.
@@ -105,6 +112,58 @@ struct AskArgs {
     json: bool,
 }
 
+#[derive(Debug, Subcommand)]
+enum JournalCommand {
+    /// Save one entry from TEXT or --stdin. Recent entries may be used in later agent runs.
+    Add(JournalAddArgs),
+    /// List recent entries, newest first.
+    List(JournalReadArgs),
+    /// Search entry text and tags.
+    Search {
+        query: String,
+        #[command(flatten)]
+        options: JournalReadArgs,
+    },
+}
+
+#[derive(Debug, Args)]
+struct JournalAddArgs {
+    #[arg(required_unless_present = "stdin", conflicts_with = "stdin")]
+    text: Option<String>,
+    /// Read a single UTF-8 entry from standard input (at most 32000 bytes).
+    #[arg(long)]
+    stdin: bool,
+    #[arg(long, default_value = "note", value_parser = ["note", "preference", "fact", "observation"])]
+    kind: String,
+    /// Tag for this entry. Repeat to add more tags.
+    #[arg(long = "tag", value_name = "TAG")]
+    tags: Vec<String>,
+    /// Print the saved entry as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct JournalReadArgs {
+    /// Maximum entries to return (up to 200 for list, 100 for search).
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct HistoryArgs {
+    /// Conversation or task thread ID, e.g. task-7.
+    #[arg(long, value_name = "ID", default_value = "main")]
+    thread: String,
+    /// Maximum messages to return (up to 300).
+    #[arg(long, default_value_t = 100)]
+    limit: usize,
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Debug, Args)]
 struct ApproveArgs {
     /// Pending approval id (shown by `ask`, the console or the inbox).
@@ -133,9 +192,37 @@ fn parse_positive_id(raw: &str) -> std::result::Result<i64, String> {
     Ok(value)
 }
 
+fn exit_cli_error(mut error: clap::Error) -> ! {
+    // Clap can quote private text in diagnostics. Use partial matches only to
+    // identify the failed command, never to execute it.
+    if error.use_stderr()
+        && Cli::command()
+            .ignore_errors(true)
+            .try_get_matches()
+            .is_ok_and(|args| matches!(args.subcommand_name(), Some("journal" | "history")))
+    {
+        match error.kind() {
+            ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
+                error.insert(
+                    ContextKind::InvalidValue,
+                    ContextValue::String("[omitted]".into()),
+                );
+                error.remove(ContextKind::SuggestedValue);
+            }
+            ErrorKind::UnknownArgument
+            | ErrorKind::InvalidSubcommand
+            | ErrorKind::TooManyValues => {
+                error.apply::<KindFormatter>().exit();
+            }
+            _ => {}
+        }
+    }
+    error.exit()
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|error| exit_cli_error(error));
     let global = GlobalConfig {
         db: cli.db,
         workspace: cli.workspace,
@@ -150,6 +237,8 @@ async fn main() -> Result<()> {
         Command::Init => cmd_init(&global),
         Command::Serve(args) => cmd_serve(&global, args).await,
         Command::Ask(args) => cmd_ask(&global, args).await,
+        Command::Journal(command) => cmd_journal(&global.db, command),
+        Command::History(args) => cmd_history(&global.db, args),
         Command::Approve(args) => cmd_decision(&global, args, true).await,
         Command::Reject(args) => cmd_decision(&global, args, false).await,
         Command::Tick => cmd_tick(&global).await,
@@ -308,6 +397,97 @@ async fn cmd_ask(global: &GlobalConfig, args: AskArgs) -> Result<()> {
     }
     if outcome.status == "error" {
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn cmd_journal_add(path: &Path, args: JournalAddArgs) -> Result<()> {
+    const MAX_BYTES: usize = 32_000;
+    let content = if args.stdin {
+        // Read one byte past the cap so oversized input is rejected, not truncated.
+        let mut text = String::new();
+        std::io::stdin()
+            .lock()
+            .take((MAX_BYTES + 1) as u64)
+            .read_to_string(&mut text)
+            .context("failed to read UTF-8 journal text from stdin")?;
+        text
+    } else {
+        args.text.context("provide TEXT or --stdin")?
+    };
+    if content.len() > MAX_BYTES || content.trim().is_empty() {
+        bail!("journal content must be 1..={MAX_BYTES} bytes and not blank");
+    }
+    let entry = Database::open(path)?.add_journal(&args.kind, &content, &args.tags)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&entry)?);
+    } else {
+        println!("Saved journal entry #{} ({})", entry.id, entry.kind);
+    }
+    Ok(())
+}
+
+fn cmd_journal(path: &Path, command: JournalCommand) -> Result<()> {
+    let (query, options) = match command {
+        JournalCommand::Add(args) => return cmd_journal_add(path, args),
+        JournalCommand::List(options) => (String::new(), options),
+        JournalCommand::Search { query, options } => (query, options),
+    };
+    let query = query.trim();
+    let db = Database::open_read_only(path)?;
+    let entries = if query.is_empty() {
+        db.list_journal(options.limit)?
+    } else {
+        db.search_journal(query, options.limit)?
+    };
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "query": query,
+                "count": entries.len(),
+                "entries": entries,
+            }))?
+        );
+    } else {
+        for entry in entries {
+            let tags = if entry.tags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", entry.tags)
+            };
+            println!("#{} {}{}: {}", entry.id, entry.kind, tags, entry.content);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_history(path: &Path, args: HistoryArgs) -> Result<()> {
+    let thread_id = match args.thread.trim() {
+        "" => "main",
+        id if id.len() > 80 => bail!("thread_id is too long"),
+        id => id,
+    };
+    let messages =
+        Database::open_read_only(path)?.thread_messages(thread_id, args.limit.clamp(1, 300))?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "thread_id": thread_id,
+                "count": messages.len(),
+                "messages": messages,
+            }))?
+        );
+    } else {
+        for message in messages {
+            let text = match message.content.as_deref() {
+                Some(text) => text,
+                None if message.tool_calls.is_some() => "[tool calls]",
+                None => "",
+            };
+            println!("{}: {text}", message.role);
+        }
     }
     Ok(())
 }
