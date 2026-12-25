@@ -28,6 +28,7 @@ pub async fn tick(
     workspace: &Path,
     now: i64,
 ) -> Result<TickReport> {
+    let _guard = db.try_run_lock()?;
     let settings = db.settings()?;
     let next_proactive_at = db
         .get_setting("next_proactive_at")?
@@ -68,7 +69,7 @@ pub async fn tick(
         }
         let next_run_at = schedule_interval(&task.schedule).map(|seconds| now + seconds);
         db.mark_task_run(task.id, now, next_run_at)?;
-        let outcome = agent::run_task(db, model, workspace, &task).await?;
+        let outcome = agent::run_task_locked(db, model, workspace, &task).await?;
         if outcome.status == "error" {
             let message = outcome
                 .error
@@ -92,32 +93,20 @@ pub async fn tick(
         });
     }
 
-    if !settings.proactive_enabled {
+    let Some((scheduled, due)) = db.reserve_heartbeat(now)? else {
         return Ok(TickReport {
             next_proactive_at,
             skipped_reason: Some("proactive research is disabled".to_string()),
             ..Default::default()
         });
-    }
-
-    let next_at = next_proactive_at.unwrap_or(0);
-    if next_at <= 0 {
-        let scheduled = now + settings.proactive_interval_secs;
-        db.set_setting("next_proactive_at", &scheduled.to_string())?;
+    };
+    if !due {
         return Ok(TickReport {
             next_proactive_at: Some(scheduled),
             ..Default::default()
         });
     }
-    if next_at > now {
-        return Ok(TickReport {
-            next_proactive_at: Some(next_at),
-            ..Default::default()
-        });
-    }
 
-    let scheduled = now + settings.proactive_interval_secs;
-    db.set_setting("next_proactive_at", &scheduled.to_string())?;
     let outcome = agent::run_proactive(db, model, workspace).await?;
     Ok(TickReport {
         ran_proactive: true,

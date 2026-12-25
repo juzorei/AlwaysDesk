@@ -9,7 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE settings (
@@ -132,6 +132,46 @@ CREATE TABLE notifications (
     task_id INTEGER,
     created_at INTEGER NOT NULL
 );
+"#;
+
+const MIGRATION_V2: &str = r#"
+CREATE TABLE tasks_v2 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    schedule TEXT NOT NULL DEFAULT 'manual',
+    status TEXT NOT NULL DEFAULT 'active',
+    next_run_at INTEGER,
+    last_run_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+INSERT INTO tasks_v2 SELECT id, title, description, schedule, status, next_run_at,
+                            last_run_at, created_at, updated_at FROM tasks;
+DROP TABLE tasks;
+ALTER TABLE tasks_v2 RENAME TO tasks;
+
+-- A deleted task may survive only as a thread or a historical task_id.
+-- Round-trip the numeric suffix to ignore unrelated threads like task-42-notes.
+INSERT INTO sqlite_sequence(name, seq)
+SELECT 'tasks', 0 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'tasks');
+WITH threads(thread_id) AS (
+    SELECT thread_id FROM messages UNION ALL
+    SELECT thread_id FROM runs UNION ALL
+    SELECT thread_id FROM approvals UNION ALL
+    SELECT thread_id FROM audit_log
+), history(task_id) AS (
+    SELECT task_id FROM runs UNION ALL
+    SELECT task_id FROM approvals UNION ALL
+    SELECT task_id FROM notifications UNION ALL
+    SELECT CASE WHEN json_valid(args) THEN
+        CASE WHEN json_type(args, '$.id') = 'integer' THEN json_extract(args, '$.id') END
+    END FROM approvals WHERE tool_name IN ('update_task', 'delete_task') UNION ALL
+    SELECT CAST(substr(thread_id, 6) AS INTEGER) FROM threads
+    WHERE thread_id = 'task-' || CAST(substr(thread_id, 6) AS INTEGER)
+)
+UPDATE sqlite_sequence SET seq = max(seq, coalesce((SELECT max(task_id) FROM history), 0))
+WHERE name = 'tasks';
 "#;
 
 pub fn now_unix() -> i64 {
@@ -316,9 +356,50 @@ pub struct StatusCounts {
 
 pub struct Database {
     conn: Connection,
+    run_lock: tokio::sync::Mutex<()>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RunBusy;
+
+impl std::fmt::Display for RunBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another agent run is active for this database; retry when it finishes")
+    }
+}
+
+impl std::error::Error for RunBusy {}
+
 impl Database {
+    fn new(conn: Connection) -> Self {
+        Self {
+            conn,
+            run_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Serialize turns across CLI processes without holding a SQLite transaction
+    /// while awaiting a model or tool. The OS releases the lock on process exit.
+    pub(crate) fn try_run_lock(
+        &self,
+    ) -> Result<(tokio::sync::MutexGuard<'_, ()>, Option<std::fs::File>)> {
+        let local = self.run_lock.try_lock().map_err(|_| RunBusy)?;
+        let Some(path) = self.conn.path().filter(|path| !path.is_empty()) else {
+            return Ok((local, None));
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(format!("{path}-run.lock"))
+            .context("failed to open agent run lock")?;
+        match file.try_lock() {
+            Ok(()) => Ok((local, Some(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Err(RunBusy.into()),
+            Err(std::fs::TryLockError::Error(err)) => Err(err).context("failed to lock agent run"),
+        }
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -329,16 +410,35 @@ impl Database {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open database {}", path.display()))?;
-        let mut db = Self { conn };
+        let mut db = Self::new(conn);
         db.configure()?;
         db.migrate()?;
         db.seed_defaults()?;
         Ok(db)
     }
 
+    /// Inspect history and journal data without initializing or upgrading the database.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| {
+                format!(
+                    "failed to open existing database {} for reading",
+                    path.display()
+                )
+            })?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let db = Self::new(conn);
+        let version = db.schema_version()?;
+        if !(1..=SCHEMA_VERSION).contains(&version) {
+            bail!("unsupported database schema version {version}");
+        }
+        Ok(db)
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("failed to open in-memory database")?;
-        let mut db = Self { conn };
+        let mut db = Self::new(conn);
         db.configure()?;
         db.migrate()?;
         db.seed_defaults()?;
@@ -360,21 +460,45 @@ impl Database {
     }
 
     pub fn migrate(&mut self) -> Result<()> {
-        let version: i64 = self
+        if self.schema_version()? == SCHEMA_VERSION {
+            return Ok(());
+        }
+        // Rebuilding tasks with FK enforcement on could cascade DROP TABLE to
+        // child rows. Change the pragma outside the transaction, even on failure.
+        let foreign_keys: bool = self
             .conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        self.conn.pragma_update(None, "foreign_keys", false)?;
+        let result = self.apply_migrations();
+        self.conn
+            .pragma_update(None, "foreign_keys", foreign_keys)?;
+        result
+    }
+
+    fn apply_migrations(&mut self) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Another process may have migrated while we waited for the writer lock.
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version > SCHEMA_VERSION {
             bail!(
                 "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
             );
         }
         if version < 1 {
-            let tx = self.conn.transaction()?;
             tx.execute_batch(MIGRATION_V1)
                 .context("failed to apply schema migration v1")?;
-            tx.pragma_update(None, "user_version", 1)?;
-            tx.commit()?;
         }
+        if version < 2 {
+            tx.execute_batch(MIGRATION_V2)
+                .context("failed to apply schema migration v2")?;
+        }
+        if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            bail!("foreign key check failed after migration");
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -531,6 +655,10 @@ impl Database {
     }
 
     pub fn update_settings(&self, patch: &SettingsPatch) -> Result<Settings> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         if let Some(name) = &patch.dot_name {
             let name = name.trim();
             if name.is_empty() || name.chars().count() > 80 {
@@ -552,8 +680,10 @@ impl Database {
             if !(1..=30 * 86_400).contains(&interval) {
                 bail!("proactive_interval_secs must be between 1 and 2592000");
             }
-            self.set_setting("proactive_interval_secs", &interval.to_string())?;
-            self.set_setting("next_proactive_at", "0")?;
+            if interval != self.settings()?.proactive_interval_secs {
+                self.set_setting("proactive_interval_secs", &interval.to_string())?;
+                self.set_setting("next_proactive_at", "0")?;
+            }
         }
         if let Some(budget) = patch.daily_token_budget {
             if !(0..=100_000_000).contains(&budget) {
@@ -567,7 +697,33 @@ impl Database {
             }
             self.set_setting("max_tool_steps", &steps.to_string())?;
         }
-        self.settings()
+        let settings = self.settings()?;
+        tx.commit()?;
+        Ok(settings)
+    }
+
+    /// Return the next heartbeat and whether this tick claimed a due run.
+    /// Load the interval only after acquiring the same writer lock as settings updates.
+    pub(crate) fn reserve_heartbeat(&self, now: i64) -> Result<Option<(i64, bool)>> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let settings = self.settings()?;
+        if !settings.proactive_enabled {
+            return Ok(None);
+        }
+        let next = self
+            .get_setting("next_proactive_at")?
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0);
+        if next > now {
+            return Ok(Some((next, false)));
+        }
+        let scheduled = now.saturating_add(settings.proactive_interval_secs);
+        self.set_setting("next_proactive_at", &scheduled.to_string())?;
+        tx.commit()?;
+        Ok(Some((scheduled, next > 0)))
     }
 
     // ----- messages -----
@@ -1016,10 +1172,12 @@ impl Database {
         args: &Value,
         target: &str,
     ) -> Result<i64> {
-        self.conn.execute(
+        let inserted = self.conn.execute(
             "INSERT INTO approvals (run_id, thread_id, task_id, tool_call_id, tool_name, args,
                                     target, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8
+             WHERE NOT EXISTS (SELECT 1 FROM approvals
+                               WHERE thread_id = ?2 AND status IN ('pending', 'executing'))",
             params![
                 run_id,
                 thread_id,
@@ -1031,6 +1189,9 @@ impl Database {
                 now_unix()
             ],
         )?;
+        if inserted == 0 {
+            bail!("thread '{thread_id}' already has an unresolved approval");
+        }
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -1060,25 +1221,82 @@ impl Database {
             .context("failed to list approvals")
     }
 
+    /// Commit before executing the tool. A crash or cancellation must not make
+    /// an action with an unknown outcome eligible for another attempt.
+    pub(crate) fn claim_approval(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE approvals SET status = 'executing' WHERE id = ?1 AND status = 'pending'",
+            [id],
+        )? == 1)
+    }
+
     pub fn decide_approval(&self, id: i64, status: &str, result: Option<&str>) -> Result<bool> {
         if !matches!(status, "approved" | "rejected" | "expired") {
             bail!("invalid approval status {status:?}");
         }
+        self.transition_approval(id, "pending", status, result)
+    }
+
+    fn transition_approval(
+        &self,
+        id: i64,
+        expected: &str,
+        status: &str,
+        result: Option<&str>,
+    ) -> Result<bool> {
         let changed = self.conn.execute(
             "UPDATE approvals SET status = ?1, result = ?2, decided_at = ?3
-             WHERE id = ?4 AND status = 'pending'",
-            params![status, result, now_unix(), id],
+             WHERE id = ?4 AND status = ?5",
+            params![status, result, now_unix(), id, expected],
         )?;
         Ok(changed > 0)
     }
 
+    pub(crate) fn finish_approval(
+        &self,
+        approval: &Approval,
+        approve: bool,
+        result: &str,
+    ) -> Result<Option<Approval>> {
+        let (expected, status) = if approve {
+            ("executing", "approved")
+        } else {
+            ("pending", "rejected")
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        if !self.transition_approval(approval.id, expected, status, Some(result))? {
+            bail!("approval {} is no longer {expected}", approval.id);
+        }
+        self.add_audit(
+            approval.run_id,
+            Some(&approval.thread_id),
+            &approval.tool_name,
+            &approval.args,
+            &approval.target,
+            status,
+            Some(result),
+        )?;
+        self.add_message(
+            &approval.thread_id,
+            "tool",
+            Some(result),
+            None,
+            Some(&approval.tool_call_id),
+        )?;
+        // Legacy threads can have multiple requests. Only the final decision resumes the model.
+        let remaining = self.pending_approval_for_thread(&approval.thread_id)?;
+        tx.commit()?;
+        Ok(remaining)
+    }
+
+    /// A thread cannot resume while its tool call has no recorded result.
     pub fn pending_approval_for_thread(&self, thread_id: &str) -> Result<Option<Approval>> {
         Ok(self
             .conn
             .query_row(
                 "SELECT id, run_id, thread_id, task_id, tool_call_id, tool_name, args, target,
                         status, created_at, decided_at, result
-                 FROM approvals WHERE thread_id = ?1 AND status = 'pending'
+                 FROM approvals WHERE thread_id = ?1 AND status IN ('pending', 'executing')
                  ORDER BY id DESC LIMIT 1",
                 [thread_id],
                 approval_from_row,
@@ -1371,6 +1589,276 @@ mod tests {
         assert!(rules
             .iter()
             .any(|rule| rule.tool == "read_file" && rule.decision == "allow"));
+    }
+
+    #[test]
+    fn v1_migration_preserves_history_and_reserves_old_task_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("legacy.sqlite");
+        let legacy = Database::new(Connection::open(&path).unwrap());
+        legacy.configure().unwrap();
+        legacy.conn.execute_batch(MIGRATION_V1).unwrap();
+        legacy.conn.pragma_update(None, "user_version", 1).unwrap();
+        let task = legacy.create_task("keep", "details", "every:60").unwrap();
+        legacy
+            .conn
+            .execute_batch(
+                "CREATE TABLE task_child (task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE);
+             INSERT INTO task_child VALUES (1);",
+            )
+            .unwrap();
+        legacy
+            .add_message("task-48", "user", Some("legacy"), None, None)
+            .unwrap();
+        legacy
+            .add_message("task-999-extra", "user", Some("unrelated"), None, None)
+            .unwrap();
+        let run = legacy
+            .start_run("task", Some("task-17"), Some(17), None, "test")
+            .unwrap();
+        let approval = legacy
+            .create_approval(
+                Some(run),
+                "task-33",
+                Some(33),
+                "call",
+                "notify",
+                &json!({}),
+                "old",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.get_task(task.id).unwrap(), Some(task));
+        assert_eq!(
+            db.conn
+                .query_row("SELECT task_id FROM task_child", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(db
+            .conn
+            .execute("INSERT INTO task_child VALUES (404)", [])
+            .is_err());
+        assert_eq!(
+            db.thread_messages("task-48", 1).unwrap()[0]
+                .content
+                .as_deref(),
+            Some("legacy")
+        );
+        assert_eq!(db.get_run(run).unwrap().unwrap().task_id, Some(17));
+        assert_eq!(
+            db.get_approval(approval).unwrap().unwrap().task_id,
+            Some(33)
+        );
+        let fresh = db.create_task("fresh", "", "manual").unwrap();
+        assert_eq!(fresh.id, 49);
+        db.delete_task(fresh.id).unwrap();
+        drop(db);
+        let reopened = Database::open(&path).unwrap();
+        assert!(reopened.create_task("new", "", "manual").unwrap().id > fresh.id);
+    }
+
+    #[test]
+    fn v1_migration_reserves_orphaned_references_without_live_tasks() {
+        for origin in [
+            "runs",
+            "approvals",
+            "run thread",
+            "approval thread",
+            "notifications",
+            "audit",
+        ] {
+            let mut db = Database::new(Connection::open_in_memory().unwrap());
+            db.configure().unwrap();
+            db.conn.execute_batch(MIGRATION_V1).unwrap();
+            db.conn.pragma_update(None, "user_version", 1).unwrap();
+            match origin {
+                "runs" => db.start_run("task", None, Some(42), None, "test"),
+                "approvals" => {
+                    db.create_approval(None, "main", Some(42), "call", "notify", &json!({}), "")
+                }
+                "run thread" => db.start_run("chat", Some("task-42"), None, None, "test"),
+                "approval thread" => {
+                    db.create_approval(None, "task-42", None, "call", "notify", &json!({}), "")
+                }
+                "notifications" => db.add_notification("info", "old", "", None, Some(42)),
+                _ => db.add_audit(
+                    None,
+                    Some("task-42"),
+                    "notify",
+                    &json!({}),
+                    "",
+                    "allow",
+                    None,
+                ),
+            }
+            .unwrap();
+            db.migrate().unwrap();
+            assert_eq!(
+                db.create_task("new", "", "manual").unwrap().id,
+                43,
+                "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_chat_approvals_reserve_their_target_ids() {
+        for tool in ["delete_task", "update_task"] {
+            let mut db = Database::new(Connection::open_in_memory().unwrap());
+            db.conn.execute_batch(MIGRATION_V1).unwrap();
+            db.conn.pragma_update(None, "user_version", 1).unwrap();
+            let task = db.create_task("old", "", "manual").unwrap();
+            db.create_approval(
+                None,
+                "main",
+                None,
+                "call",
+                tool,
+                &json!({"id":task.id}),
+                "old",
+            )
+            .unwrap();
+            db.delete_task(task.id).unwrap();
+            db.migrate().unwrap();
+            let fresh = db.create_task("new", "", "manual").unwrap();
+            assert!(fresh.id > task.id, "{tool} reused the deleted task ID");
+        }
+    }
+
+    #[test]
+    fn a_second_writer_cannot_queue_another_unresolved_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sqlite");
+        let first = Database::open(&path).unwrap();
+        let second = Database::open(&path).unwrap();
+        let queue = |db: &Database, thread| {
+            db.create_approval(None, thread, None, "call", "notify", &json!({}), "test")
+        };
+        let action = queue(&first, "main").unwrap();
+        assert!(queue(&second, "main").is_err());
+        first.claim_approval(action).unwrap();
+        assert!(queue(&second, "main").is_err());
+        assert!(queue(&second, "other").is_ok());
+        first
+            .finish_approval(&first.get_approval(action).unwrap().unwrap(), true, "done")
+            .unwrap();
+        assert!(queue(&second, "main").is_ok());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_uses_the_interval_committed_while_waiting_for_a_writer() {
+        thread_local! {
+            static WRITER: std::cell::RefCell<Option<Database>> = const { std::cell::RefCell::new(None) };
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sqlite");
+        let mut db = Database::open(&path).unwrap();
+        let writer = Database::open(&path).unwrap();
+        writer.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer.set_setting("proactive_interval_secs", "60").unwrap();
+        writer.set_setting("next_proactive_at", "0").unwrap();
+        WRITER.replace(Some(writer));
+        db.conn
+            .busy_handler(Some(|_| {
+                WRITER
+                    .take()
+                    .is_some_and(|writer| writer.conn.execute_batch("COMMIT").is_ok())
+            }))
+            .unwrap();
+        let model = crate::model::ModelClient::new(crate::model::ModelConfig {
+            base_url: "http://127.0.0.1:0/v1".into(),
+            model: "test".into(),
+            api_key_env: "ALWAYSDESK_TEST_SURELY_UNSET".into(),
+            timeout_secs: 1,
+        })
+        .unwrap();
+        let report = crate::scheduler::tick(&db, &model, dir.path(), 1000)
+            .await
+            .unwrap();
+        assert!(!report.ran_proactive);
+        assert_eq!(report.next_proactive_at, Some(1060));
+        assert_eq!(
+            db.get_setting("next_proactive_at").unwrap().as_deref(),
+            Some("1060")
+        );
+    }
+
+    #[test]
+    fn deleted_task_ids_are_not_reused_even_without_history() {
+        let db = Database::open_in_memory().unwrap();
+        let first = db.create_task("first", "", "manual").unwrap();
+        db.delete_task(first.id).unwrap();
+        assert!(db.create_task("second", "", "manual").unwrap().id > first.id);
+    }
+
+    #[test]
+    fn settings_validation_failure_leaves_schedule_and_other_fields_intact() {
+        let db = Database::open_in_memory().unwrap();
+        db.set_setting("next_proactive_at", "12345").unwrap();
+        let before = db.settings().unwrap();
+        assert!(db
+            .update_settings(&SettingsPatch {
+                dot_name: Some("partial".into()),
+                proactive_interval_secs: Some(30),
+                max_tool_steps: Some(0),
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(db.settings().unwrap(), before);
+        assert_eq!(
+            db.get_setting("next_proactive_at").unwrap().as_deref(),
+            Some("12345")
+        );
+    }
+
+    #[test]
+    fn settings_schedule_write_failure_rolls_back_the_patch() {
+        let db = Database::open_in_memory().unwrap();
+        db.set_setting("next_proactive_at", "12345").unwrap();
+        let before = db.settings().unwrap();
+        db.conn.execute_batch(
+            "CREATE TRIGGER fail_schedule BEFORE UPDATE ON settings WHEN NEW.key = 'next_proactive_at'
+             BEGIN SELECT RAISE(ABORT, 'schedule unavailable'); END;",
+        ).unwrap();
+        assert!(db
+            .update_settings(&SettingsPatch {
+                dot_name: Some("partial".into()),
+                proactive_interval_secs: Some(30),
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(db.settings().unwrap(), before);
+        assert_eq!(
+            db.get_setting("next_proactive_at").unwrap().as_deref(),
+            Some("12345")
+        );
+    }
+
+    #[test]
+    fn settings_only_reset_the_schedule_when_interval_changes() {
+        let db = Database::open_in_memory().unwrap();
+        db.set_setting("next_proactive_at", "12345").unwrap();
+        let mut patch = SettingsPatch {
+            dot_name: Some("Nova".into()),
+            proactive_interval_secs: Some(db.settings().unwrap().proactive_interval_secs),
+            ..Default::default()
+        };
+        db.update_settings(&patch).unwrap();
+        assert_eq!(
+            db.get_setting("next_proactive_at").unwrap().as_deref(),
+            Some("12345")
+        );
+        patch.proactive_interval_secs = Some(30);
+        db.update_settings(&patch).unwrap();
+        assert_eq!(
+            db.get_setting("next_proactive_at").unwrap().as_deref(),
+            Some("0")
+        );
     }
 
     #[test]

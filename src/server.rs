@@ -66,6 +66,15 @@ impl ApiError {
         }
     }
 
+    fn agent(err: anyhow::Error) -> Self {
+        let message = format!("{err:#}");
+        if err.is::<crate::db::RunBusy>() || message.contains("pending approval") {
+            Self::conflict(message)
+        } else {
+            Self::bad(message)
+        }
+    }
+
     fn not_found(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
@@ -379,33 +388,26 @@ async fn post_chat(
     }
     let thread_id = body.thread_id.unwrap_or_else(|| "main".to_string());
     ensure_workspace(&state)?;
-    let _guard = state.run_lock.lock().await;
+    let guard = state.run_lock.clone().lock_owned().await;
     let state_for_task = state.clone();
     let thread_for_task = thread_id;
     let message_for_task = message.to_string();
     let outcome = tokio::task::spawn_blocking(move || -> Result<agent::RunOutcome, ApiError> {
+        let _guard = guard;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|err| ApiError::internal(format!("failed to start runtime: {err}")))?;
         let db = open_db(&state_for_task)?;
-        match runtime.block_on(agent::run_chat(
-            &db,
-            state_for_task.model.as_ref(),
-            &state_for_task.workspace,
-            &thread_for_task,
-            &message_for_task,
-        )) {
-            Ok(outcome) => Ok(outcome),
-            Err(err) => {
-                let message = format!("{err:#}");
-                if message.contains("pending approval") {
-                    Err(ApiError::conflict(message))
-                } else {
-                    Err(ApiError::bad(message))
-                }
-            }
-        }
+        runtime
+            .block_on(agent::run_chat(
+                &db,
+                state_for_task.model.as_ref(),
+                &state_for_task.workspace,
+                &thread_for_task,
+                &message_for_task,
+            ))
+            .map_err(ApiError::agent)
     })
     .await
     .map_err(|err| ApiError::internal(format!("agent task failed: {err}")))??;
@@ -488,7 +490,7 @@ async fn run_task_api(
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, ApiError> {
     ensure_workspace(&state)?;
-    let _guard = state.run_lock.lock().await;
+    let guard = state.run_lock.clone().lock_owned().await;
     let task = {
         let db = open_db(&state)?;
         let task = db
@@ -507,26 +509,27 @@ async fn run_task_api(
     };
     let state_for_task = state.clone();
     let outcome = tokio::task::spawn_blocking(move || -> Result<agent::RunOutcome, ApiError> {
+        let _guard = guard;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|err| ApiError::internal(format!("failed to start runtime: {err}")))?;
         let db = open_db(&state_for_task)?;
-        runtime
+        let outcome = runtime
             .block_on(agent::run_task(
                 &db,
                 state_for_task.model.as_ref(),
                 &state_for_task.workspace,
                 &task,
             ))
-            .map_err(|err| ApiError::bad(format!("{err:#}")))
+            .map_err(ApiError::agent)?;
+        if let Some(updated) = db.get_task(id)? {
+            db.mark_task_run(id, now_unix(), updated.next_run_at)?;
+        }
+        Ok(outcome)
     })
     .await
     .map_err(|err| ApiError::internal(format!("agent task failed: {err}")))??;
-    let db = open_db(&state)?;
-    if let Some(updated) = db.get_task(id)? {
-        let _ = db.mark_task_run(id, now_unix(), updated.next_run_at);
-    }
     Ok(Json(
         serde_json::to_value(outcome).map_err(ApiError::internal)?,
     ))
@@ -654,7 +657,7 @@ async fn resolve_approval_handler(
     reason: Option<String>,
 ) -> Result<Json<Value>, ApiError> {
     ensure_workspace(&state)?;
-    let _guard = state.run_lock.lock().await;
+    let guard = state.run_lock.clone().lock_owned().await;
     {
         let db = open_db(&state)?;
         if db.get_approval(id)?.is_none() {
@@ -663,6 +666,7 @@ async fn resolve_approval_handler(
     }
     let state_for_task = state.clone();
     let outcome = tokio::task::spawn_blocking(move || -> Result<agent::RunOutcome, ApiError> {
+        let _guard = guard;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -677,7 +681,7 @@ async fn resolve_approval_handler(
                 approve,
                 reason.as_deref(),
             ))
-            .map_err(|err| ApiError::bad(format!("{err:#}")))
+            .map_err(ApiError::agent)
     })
     .await
     .map_err(|err| ApiError::internal(format!("agent task failed: {err}")))??;
@@ -1075,6 +1079,350 @@ mod tests {
         let system = captured[0]["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("Aster"));
         assert!(system.contains("AlwaysDesk"));
+    }
+
+    #[tokio::test]
+    async fn empty_model_response_still_counts_reported_usage() {
+        let env = setup(vec![text_response("   ")], None).await;
+        let db = open_db(&env.state).unwrap();
+        let outcome = agent::run_chat(&db, &env.state.model, &env.state.workspace, "main", "test")
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "error");
+        assert_eq!((outcome.tokens_in, outcome.tokens_out), (10, 5));
+        let persisted = db.get_run(outcome.run_id).unwrap().unwrap();
+        assert_eq!(persisted.status, "error");
+        assert_eq!((persisted.tokens_in, persisted.tokens_out), (10, 5));
+        assert_eq!(db.tokens_today(persisted.started_at).unwrap(), 15);
+        assert_eq!(db.thread_messages("main", 5).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn provider_error_counts_only_reported_tokens() {
+        let env = setup(vec![], None).await;
+        env._server.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_json(
+                    json!({"error": "invalid response", "usage": {"prompt_tokens": 9}}),
+                ),
+            )
+            .mount(&env._server)
+            .await;
+        let db = open_db(&env.state).unwrap();
+        let outcome = agent::run_chat(&db, &env.state.model, &env.state.workspace, "main", "test")
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "error");
+        assert_eq!((outcome.tokens_in, outcome.tokens_out), (9, 0));
+    }
+
+    #[tokio::test]
+    async fn missing_choice_preserves_usage_from_previous_steps_and_failure() {
+        let env = setup(
+            vec![
+                tool_response("call", "list_tasks", json!({})),
+                json!({"choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 4}}),
+            ],
+            None,
+        )
+        .await;
+        let db = open_db(&env.state).unwrap();
+        let outcome = agent::run_chat(&db, &env.state.model, &env.state.workspace, "main", "test")
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "error");
+        assert_eq!((outcome.tokens_in, outcome.tokens_out), (23, 10));
+        let run = db.get_run(outcome.run_id).unwrap().unwrap();
+        assert_eq!((run.tokens_in, run.tokens_out), (23, 10));
+    }
+
+    #[tokio::test]
+    async fn busy_database_reports_conflicts_without_consuming_work() {
+        let env = setup(vec![], None).await;
+        let owner = open_db(&env.state).unwrap();
+        let other = open_db(&env.state).unwrap();
+        let task = owner.create_task("due", "", "every:60").unwrap();
+        owner.set_task_next_run(task.id, Some(1)).unwrap();
+        let id = owner
+            .create_approval(None, "other", None, "call", "notify", &json!({}), "test")
+            .unwrap();
+        let guard = owner.try_run_lock().unwrap();
+        for (uri, body) in [
+            ("/api/chat".to_string(), Some(json!({"message":"busy"}))),
+            (format!("/api/tasks/{}/run", task.id), None),
+            (format!("/api/approvals/{id}/reject"), Some(json!({}))),
+        ] {
+            let (status, _, _) = send(&env.router, "POST", &uri, None, body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{uri}");
+        }
+        let err = crate::scheduler::tick(&other, &env.state.model, &env.state.workspace, 10)
+            .await
+            .unwrap_err();
+        assert!(err.is::<crate::db::RunBusy>());
+        assert_eq!(
+            other.get_task(task.id).unwrap().unwrap().next_run_at,
+            Some(1)
+        );
+        assert_eq!(other.get_approval(id).unwrap().unwrap().status, "pending");
+        assert!(other.list_runs(10).unwrap().is_empty());
+        drop(guard);
+        let report = crate::scheduler::tick(&other, &env.state.model, &env.state.workspace, 10)
+            .await
+            .unwrap();
+        assert_eq!(report.ran_task, Some(task.id));
+    }
+
+    #[tokio::test]
+    async fn competing_chat_turn_does_not_leave_unanswered_tool_calls() {
+        let env = setup(
+            vec![
+                tool_response("one", "delete_task", json!({"id": 1})),
+                tool_response("two", "delete_task", json!({"id": 2})),
+            ],
+            None,
+        )
+        .await;
+        let first = open_db(&env.state).unwrap();
+        let second = open_db(&env.state).unwrap();
+        let (a, b) = tokio::join!(
+            agent::run_chat(
+                &first,
+                &env.state.model,
+                &env.state.workspace,
+                "main",
+                "first"
+            ),
+            agent::run_chat(
+                &second,
+                &env.state.model,
+                &env.state.workspace,
+                "main",
+                "second"
+            ),
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert_eq!(first.list_approvals(None).unwrap().len(), 1);
+        let history = first.thread_messages("main", 10).unwrap();
+        assert_eq!(history.iter().filter(|m| m.tool_calls.is_some()).count(), 1);
+        assert_eq!(history.len(), 2);
+        assert_eq!(env.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejecting_a_legacy_duplicate_does_not_resume_an_executing_thread() {
+        let env = setup(vec![text_response("must not be requested")], None).await;
+        let db = open_db(&env.state).unwrap();
+        let first = db
+            .create_approval(None, "main", None, "one", "notify", &json!({}), "first")
+            .unwrap();
+        assert!(db.claim_approval(first).unwrap());
+        let legacy = rusqlite::Connection::open(&*env.state.db_path).unwrap();
+        legacy
+            .execute_batch(
+                "INSERT INTO approvals (thread_id, tool_call_id, tool_name, args, created_at)
+             VALUES ('main', 'two', 'notify', '{}', 1);",
+            )
+            .unwrap();
+        let second = legacy.last_insert_rowid();
+        let outcome = agent::resolve_approval(
+            &db,
+            &env.state.model,
+            &env.state.workspace,
+            second,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(env._server.received_requests().await.unwrap().is_empty());
+        assert_eq!(outcome.status, "awaiting_approval");
+        assert_eq!(outcome.pending_approval.unwrap().id, first);
+        assert_eq!(db.get_approval(second).unwrap().unwrap().status, "rejected");
+    }
+
+    #[tokio::test]
+    async fn rejection_without_audit_leaves_approval_pending() {
+        let env = setup(vec![], None).await;
+        let db = open_db(&env.state).unwrap();
+        let id = db
+            .create_approval(
+                None,
+                "main",
+                None,
+                "call",
+                "notify",
+                &json!({"title":"once"}),
+                "once",
+            )
+            .unwrap();
+        rusqlite::Connection::open(&*env.state.db_path).unwrap().execute_batch(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'no space'); END;"
+        ).unwrap();
+        assert!(agent::resolve_approval(
+            &db,
+            &env.state.model,
+            &env.state.workspace,
+            id,
+            false,
+            None
+        )
+        .await
+        .is_err());
+        assert_eq!(db.get_approval(id).unwrap().unwrap().status, "pending");
+        assert!(db.thread_messages("main", 5).unwrap().is_empty());
+    }
+
+    async fn fetch_approval(env: &TestEnv) -> i64 {
+        Mock::given(method("GET"))
+            .and(path("/fixture"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("ok")
+                    .set_delay(std::time::Duration::from_millis(200)),
+            )
+            .mount(&env._server)
+            .await;
+        let url = format!("{}/fixture", env._server.uri());
+        open_db(&env.state)
+            .unwrap()
+            .create_approval(
+                None,
+                "main",
+                None,
+                "call",
+                "fetch_url",
+                &json!({"url": url}),
+                &url,
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn concurrent_approval_resolvers_execute_once_across_connections() {
+        let env = setup(vec![], None).await;
+        let id = fetch_approval(&env).await;
+        let first = open_db(&env.state).unwrap();
+        let second = open_db(&env.state).unwrap();
+        let resolve = |db| {
+            agent::resolve_approval(db, &env.state.model, &env.state.workspace, id, true, None)
+        };
+        let (a, b) = tokio::join!(resolve(&first), resolve(&second));
+        assert_ne!(a.is_ok(), b.is_ok());
+        let calls = env._server.received_requests().await.unwrap();
+        assert_eq!(
+            calls.iter().filter(|r| r.url.path() == "/fixture").count(),
+            1
+        );
+        assert_eq!(first.list_audit(5).unwrap().len(), 1);
+        assert_eq!(
+            second
+                .thread_messages("main", 5)
+                .unwrap()
+                .iter()
+                .filter(|m| m.role == "tool")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_tool_future_keeps_claim_and_blocks_replay() {
+        let env = setup(vec![], None).await;
+        let id = fetch_approval(&env).await;
+        let db = open_db(&env.state).unwrap();
+        let other = open_db(&env.state).unwrap();
+        {
+            let mut pending = Box::pin(agent::resolve_approval(
+                &db,
+                &env.state.model,
+                &env.state.workspace,
+                id,
+                true,
+                None,
+            ));
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            assert_eq!(other.get_approval(id).unwrap().unwrap().status, "executing");
+            other.set_setting("unrelated", "ok").unwrap();
+        }
+        drop(db);
+        let reopened = open_db(&env.state).unwrap();
+        for approve in [false, true] {
+            assert!(agent::resolve_approval(
+                &reopened,
+                &env.state.model,
+                &env.state.workspace,
+                id,
+                approve,
+                None
+            )
+            .await
+            .is_err());
+        }
+        assert!(agent::run_chat(
+            &other,
+            &env.state.model,
+            &env.state.workspace,
+            "main",
+            "retry"
+        )
+        .await
+        .is_err());
+        assert!(env.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_handler_keeps_run_lock_until_worker_finishes() {
+        let env = setup(vec![], None).await;
+        let id = fetch_approval(&env).await;
+        let mut request = Box::pin(resolve_approval_handler(env.state.clone(), id, true, None));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        drop(request);
+        let still_locked = env.state.run_lock.try_lock().is_err();
+        let _guard = env.state.run_lock.lock().await;
+        assert!(still_locked);
+        assert_eq!(
+            open_db(&env.state)
+                .unwrap()
+                .get_approval(id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "approved"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_tool_message_rolls_back_decision_and_audit_without_replay() {
+        let env = setup(vec![], None).await;
+        let db = open_db(&env.state).unwrap();
+        let id = db
+            .create_approval(
+                None,
+                "main",
+                None,
+                "call",
+                "notify",
+                &json!({"title":"once"}),
+                "once",
+            )
+            .unwrap();
+        let other = rusqlite::Connection::open(&*env.state.db_path).unwrap();
+        other
+            .execute_batch(
+                "CREATE TRIGGER fail_tool BEFORE INSERT ON messages WHEN NEW.role='tool'
+            BEGIN SELECT RAISE(ABORT, 'no space'); END;",
+            )
+            .unwrap();
+        let resolve =
+            || agent::resolve_approval(&db, &env.state.model, &env.state.workspace, id, true, None);
+        assert!(resolve().await.is_err());
+        assert_eq!(db.get_approval(id).unwrap().unwrap().status, "executing");
+        assert!(db.list_audit(5).unwrap().is_empty());
+        assert!(db.thread_messages("main", 5).unwrap().is_empty());
+        other.execute_batch("DROP TRIGGER fail_tool").unwrap();
+        assert!(resolve().await.is_err());
+        assert_eq!(db.list_notifications(false, 10).unwrap().len(), 1);
     }
 
     #[tokio::test]

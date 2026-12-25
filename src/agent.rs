@@ -84,11 +84,13 @@ pub async fn run_chat(
         bail!("message must not be empty");
     }
     let thread_id = normalize_thread_id(thread_id)?;
+    let _guard = db.try_run_lock()?;
     if let Some(pending) = db.pending_approval_for_thread(&thread_id)? {
         bail!(
-            "thread '{thread_id}' has pending approval #{} ({}); approve or reject it first",
+            "thread '{thread_id}' has pending approval #{} ({}, {}); wait for resolution before continuing",
             pending.id,
-            pending.tool_name
+            pending.tool_name,
+            pending.status
         );
     }
     let settings = db.settings()?;
@@ -112,6 +114,17 @@ pub async fn run_chat(
 
 /// Run a due background task.
 pub async fn run_task(
+    db: &Database,
+    model: &ModelClient,
+    workspace: &Path,
+    task: &Task,
+) -> Result<RunOutcome> {
+    let _guard = db.try_run_lock()?;
+    run_task_locked(db, model, workspace, task).await
+}
+
+/// The scheduler holds the run lock from before it selects a due task.
+pub(crate) async fn run_task_locked(
     db: &Database,
     model: &ModelClient,
     workspace: &Path,
@@ -248,6 +261,7 @@ pub async fn resolve_approval(
     approve: bool,
     reason: Option<&str>,
 ) -> Result<RunOutcome> {
+    let _guard = db.try_run_lock()?;
     let approval = db
         .get_approval(approval_id)?
         .ok_or_else(|| anyhow!("approval {approval_id} not found"))?;
@@ -255,6 +269,9 @@ pub async fn resolve_approval(
         bail!("approval {approval_id} is already {}", approval.status);
     }
     let result_text = if approve {
+        if !db.claim_approval(approval_id)? {
+            bail!("approval {approval_id} is no longer pending");
+        }
         let ctx = ToolContext {
             db,
             workspace,
@@ -276,26 +293,7 @@ pub async fn resolve_approval(
             .unwrap_or_default();
         format!("Error: user rejected this action.{reason}")
     };
-    let decided_status = if approve { "approved" } else { "rejected" };
-    if !db.decide_approval(approval_id, decided_status, Some(&result_text))? {
-        bail!("approval {approval_id} was already decided");
-    }
-    db.add_audit(
-        approval.run_id,
-        Some(&approval.thread_id),
-        &approval.tool_name,
-        &approval.args,
-        &approval.target,
-        decided_status,
-        Some(&result_text),
-    )?;
-    db.add_message(
-        &approval.thread_id,
-        "tool",
-        Some(&result_text),
-        None,
-        Some(&approval.tool_call_id),
-    )?;
+    let remaining = db.finish_approval(&approval, approve, &result_text)?;
 
     let settings = db.settings()?;
     let run_id = db.start_run(
@@ -305,6 +303,23 @@ pub async fn resolve_approval(
         approval.run_id,
         model.model(),
     )?;
+    if let Some(other) = remaining {
+        let reply = format!(
+            "Decision recorded. Waiting for approval #{} ({}).",
+            other.id, other.status
+        );
+        db.finish_run(run_id, "awaiting_approval", Some(&reply), None)?;
+        return Ok(RunOutcome {
+            run_id,
+            status: "awaiting_approval".into(),
+            reply: Some(reply),
+            summary: None,
+            error: None,
+            pending_approval: Some(other),
+            tokens_in: 0,
+            tokens_out: 0,
+        });
+    }
     let mode = if approval.task_id.is_some() {
         RunMode::Task
     } else {
@@ -406,6 +421,11 @@ async fn execute_run_inner(params: &LoopParams<'_>) -> Result<RunOutcome> {
         let response = match model.complete(&messages, &tool_specs).await {
             Ok(response) => response,
             Err(err) => {
+                if let Some(usage) = err.downcast_ref::<crate::model::ReportedUsage>() {
+                    tokens_in += usage.tokens_in;
+                    tokens_out += usage.tokens_out;
+                    db.add_run_tokens(params.run_id, usage.tokens_in, usage.tokens_out)?;
+                }
                 let message = format!("{err:#}");
                 db.finish_run(params.run_id, "error", None, Some(&message))?;
                 return Ok(RunOutcome {

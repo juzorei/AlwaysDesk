@@ -46,6 +46,35 @@ pub struct ModelResponse {
     pub finish_reason: Option<String>,
 }
 
+/// Usage may be billable even when the provider did not return a usable choice.
+#[derive(Debug)]
+pub(crate) struct ReportedUsage {
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+}
+
+impl std::fmt::Display for ReportedUsage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "provider reported {} input and {} output tokens",
+            self.tokens_in, self.tokens_out
+        )
+    }
+}
+
+fn with_reported_usage(error: anyhow::Error, value: &Value) -> anyhow::Error {
+    let tokens_in = extract_usage(value, "prompt_tokens");
+    let tokens_out = extract_usage(value, "completion_tokens");
+    if tokens_in.is_none() && tokens_out.is_none() {
+        return error;
+    }
+    error.context(ReportedUsage {
+        tokens_in: tokens_in.unwrap_or_default(),
+        tokens_out: tokens_out.unwrap_or_default(),
+    })
+}
+
 pub struct ModelClient {
     config: ModelConfig,
     client: reqwest::Client,
@@ -88,15 +117,20 @@ impl ModelClient {
             .with_context(|| format!("model request to {url} failed"))?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
+        let value = serde_json::from_str::<Value>(&body);
         if !status.is_success() {
-            bail!(
+            let error = anyhow!(
                 "model API error {status}: {}",
                 snippet(&body, MAX_ERROR_SNIPPET_CHARS)
             );
+            return Err(match value {
+                Ok(value) => with_reported_usage(error, &value),
+                Err(_) => error,
+            });
         }
-        let value: Value =
-            serde_json::from_str(&body).context("model API returned invalid JSON")?;
+        let value = value.context("model API returned invalid JSON")?;
         parse_model_response(&value, messages, tools)
+            .map_err(|error| with_reported_usage(error, &value))
     }
 }
 
